@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Copy a video's transcript to the clipboard without leaving files behind."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+TAG_RE = re.compile(r"<[^>]+>")
+REGION_RE = re.compile(r"^[A-Z]{2}$|^[0-9]{3}$")
+CLIPBOARD_COMMANDS = [
+    ["pbcopy"],
+    ["wl-copy"],
+    ["xclip", "-selection", "clipboard"],
+    ["xsel", "--clipboard", "--input"],
+]
+
+
+def run_yt_dlp(args: list[str]) -> subprocess.CompletedProcess:
+    result = subprocess.run(
+        ["yt-dlp", "--no-playlist", "--no-warnings", *args],
+        capture_output=True,
+        text=True,
+    )
+
+    if result.returncode != 0:
+        sys.exit(f"yt-dlp failed: {result.stderr.strip() or 'unknown error'}")
+
+    return result
+
+
+def rank(track: str, lang: str) -> int:
+    """Score a subtitle track name, lower being a better match for lang.
+
+    YouTube offers the requested language machine-translated from every other
+    language it has, listed as `en-ar`, `en-zh-Hans` and so on. Those are a
+    last resort, so real variants (`en`, `en-orig`, `en-US`) sort ahead of
+    them and only one track ever gets downloaded.
+    """
+    if track == lang:
+        return 0
+    if track == f"{lang}-orig":
+        return 1
+    if track.startswith(f"{lang}-") and REGION_RE.match(track[len(lang) + 1 :]):
+        return 2
+    return 3
+
+
+def pick_track(url: str, lang: str) -> str:
+    """Return the name of the best subtitle track for lang."""
+    info = json.loads(run_yt_dlp(["--skip-download", "--dump-json", url]).stdout)
+
+    # Human-written subtitles beat auto-generated ones at any rank.
+    for offset, key in enumerate(("subtitles", "automatic_captions")):
+        tracks = [t for t in info.get(key) or {} if t.split("-")[0] == lang]
+        if tracks:
+            return min(tracks, key=lambda t: (rank(t, lang), offset, t))
+
+    sys.exit(f"No '{lang}' subtitles available for that video")
+
+
+def download_subs(url: str, track: str, workdir: Path) -> list[Path]:
+    """Fetch one subtitle track into workdir and return the .vtt files written."""
+    run_yt_dlp(
+        [
+            "--skip-download",
+            "--write-subs",
+            "--write-auto-subs",
+            "--sub-format", "vtt",
+            "--sub-langs", track,
+            "--quiet",
+            "-o", str(workdir / "sub.%(ext)s"),
+            url,
+        ]
+    )
+
+    return sorted(workdir.glob("*.vtt"))
+
+
+def vtt_to_text(vtt: str) -> str:
+    """Strip cue timings and markup from a WebVTT file, dropping repeats.
+
+    Auto-generated captions scroll, so each cue tends to repeat the tail of
+    the one before it. Skipping a line that matches the last kept line
+    collapses that duplication without touching genuine repetition further
+    apart in the transcript.
+    """
+    lines: list[str] = []
+
+    for block in re.split(r"\n\s*\n", vtt):
+        for line in block.splitlines():
+            line = line.strip()
+            if (
+                not line
+                or "-->" in line
+                or line.startswith(("WEBVTT", "Kind:", "Language:", "NOTE", "STYLE"))
+                or line.isdigit()
+            ):
+                continue
+
+            line = TAG_RE.sub("", line).replace("&nbsp;", " ").strip()
+            if line and (not lines or line != lines[-1]):
+                lines.append(line)
+
+    return "\n".join(lines)
+
+
+def copy_to_clipboard(text: str) -> None:
+    for command in CLIPBOARD_COMMANDS:
+        if shutil.which(command[0]):
+            subprocess.run(command, input=text, text=True, check=True)
+            return
+
+    sys.exit("No clipboard command found (tried pbcopy, wl-copy, xclip, xsel)")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Copy a video's transcript to the clipboard, leaving no files behind."
+    )
+    parser.add_argument("url", help="URL of the video")
+    parser.add_argument(
+        "-l", "--lang", default="en", help="Subtitle language (default: en)"
+    )
+    parser.add_argument(
+        "-p",
+        "--print",
+        dest="to_stdout",
+        action="store_true",
+        help="Print the transcript instead of copying it",
+    )
+    args = parser.parse_args()
+
+    if not shutil.which("yt-dlp"):
+        sys.exit("yt-dlp is not installed")
+
+    track = pick_track(args.url, args.lang)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        workdir = Path(tmp)
+        subs = download_subs(args.url, track, workdir)
+
+        if not subs:
+            sys.exit(f"yt-dlp wrote no '{track}' subtitles for that video")
+
+        text = vtt_to_text(subs[0].read_text(encoding="utf-8"))
+
+    if not text:
+        sys.exit("Subtitles were empty after cleanup")
+
+    if args.to_stdout:
+        print(text)
+    else:
+        copy_to_clipboard(text)
+        print(
+            f"Copied {track} transcript to clipboard ({len(text.split())} words)",
+            file=sys.stderr,
+        )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,19 @@
+#!/bin/sh
+# Password prompt for programs that can't ask in a terminal (sudo with no tty,
+# `sudo -A`, or anything else that speaks the askpass protocol): shows a
+# hidden-input macOS dialog and prints the password to stdout.
+#
+# $1 is the prompt the caller passes (sudo sends e.g. "Password:"). Gives up
+# after 2 minutes so an unattended job doesn't hang forever; cancel or timeout
+# exits non-zero, which the caller treats as a failed password.
+exec osascript - "${1:-Password:}" "$(ps -o comm= -p "$PPID" 2>/dev/null)" <<'EOF'
+on run argv
+	set thePrompt to item 1 of argv
+	set theCaller to item 2 of argv
+	set msg to thePrompt
+	if theCaller is not "" then set msg to theCaller & " is asking for your password." & return & return & thePrompt
+	set r to display dialog msg default answer "" with hidden answer with title "askpass" with icon caution giving up after 120
+	if gave up of r then error number -128
+	return text returned of r
+end run
+EOF

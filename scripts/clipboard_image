@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+
+import subprocess
+import sys
+import tempfile
+import os
+
+FORMATS = [
+    ("PNGf", ".png"),
+    ("TIFF", ".tiff"),
+    ("JPEG", ".jpg"),
+    ("GIFf", ".gif"),
+    ("BMPf", ".bmp"),
+    ("PDF ", ".pdf"),
+]
+
+
+def main():
+    info = subprocess.run(
+        ["osascript", "-e", "clipboard info"],
+        capture_output=True,
+        text=True,
+    )
+
+    clipboard_class = None
+    ext = None
+    for fmt, e in FORMATS:
+        if f"«class {fmt}»" in info.stdout:
+            clipboard_class = fmt
+            ext = e
+            break
+
+    if clipboard_class is None:
+        sys.exit(1)
+
+    tmp = tempfile.NamedTemporaryFile(suffix=ext, delete=False)
+    tmp.close()
+
+    result = subprocess.run(
+        [
+            "osascript",
+            "-e",
+            f'set theClip to the clipboard as «class {clipboard_class}»\n'
+            f'set theFile to open for access POSIX file "{tmp.name}" with write permission\n'
+            f'write theClip to theFile\n'
+            f'close access theFile',
+        ],
+        capture_output=True,
+    )
+
+    if result.returncode == 0 and os.path.getsize(tmp.name) > 0:
+        print(tmp.name)
+    else:
+        os.unlink(tmp.name)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
